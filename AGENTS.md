@@ -19,6 +19,11 @@ million rows in about an hour and blocked production for the rest of the day.
   ```
 
 - `wrangler d1 execute minilytics --remote` is fine for single-row lookups and the migrations CI already runs.
+- On 2026-11-30 it happened again: one self-join on `events` through a CTE read 8.3 million rows (SQLite recomputed the
+  CTE for every row) and blocked production until midnight UTC. Since then a PreToolUse hook on codebox-one
+  (`~/.claude/hooks/guard-minilytics-d1.sh`, wired into Claude Code and Codex) blocks every remote `d1 execute` on this
+  database except migration files. For a true primary-key lookup, prefix the command with `MINILYTICS_D1_SINGLE_ROW=1`
+  and state the expected `rows_read` first. Never work around the hook.
 - Check usage with `npx wrangler d1 info minilytics` (`rows_read_24h`) and see which queries read the most rows with
   `npx wrangler d1 insights minilytics --timePeriod 1d --sort-type sum --sort-by reads`.
 - A new dashboard query must use an index (`EXPLAIN QUERY PLAN`). A full scan of `events` grows with every visit.
