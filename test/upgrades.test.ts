@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { digestWeek, parseDigest } from '../src/shared/digest';
 import { classify } from '../src/shared/sources';
 import { chargeToken, createToken, handleRpc, ReportError, runReport, useToken } from '../src/worker/agent';
 import { ingest } from '../src/worker/collect';
@@ -406,6 +407,8 @@ describe('alerts, scheduled checks and notifications', () => {
     await recordPayment(d1, site, { id: 'pay_1', provider: 'api', ts: now - 2 * DAY, amount: 2900, kind: 'payment', currency: 'USD', visitorId: 'visitor-0001' });
     const { rows } = await loadDays(d1, [site, quiet], () => 0, now);
     expect(await weeklyDigest(d1, [site, quiet], rows, now)).toBe('• Shop: 10 visitors (+100%), $29 from 1 payment');
+    // The dashboard reads this text back into a table; keep the two in step.
+    expect(parseDigest(await weeklyDigest(d1, [site, quiet], rows, now) as string)).toEqual([{ name: 'Shop', visitors: 10, change: 100, money: '$29 from 1 payment' }]);
 
     const report = await runScheduled({ DB: d1 } as unknown as Env, now, '', rates);
     expect(report.digest).toBe(true);
@@ -492,5 +495,29 @@ describe('agent access', () => {
     expect(payments).not.toContain('Jane');
     const all = (await runReport(d1, 'portfolio', {})) as any;
     expect(all.sites[0]).not.toHaveProperty('series');
+  });
+});
+
+describe('weekly summary on the dashboard', () => {
+  it('reads every line shape the worker writes, and refuses unknown ones', () => {
+    expect(
+      parseDigest('• Minera Minas: 1,905 visitors (-36%)\n• Dropfolio: 641 visitors (+131%), no revenue ($11 the week before)\n• Hopfolio: 48 visitors\n• Shop: 0 visitors, $40 from 2 payments\n• Cabra Mail: 1 visitor (-67%)'),
+    ).toEqual([
+      { name: 'Minera Minas', visitors: 1905, change: -36, money: null },
+      { name: 'Dropfolio', visitors: 641, change: 131, money: 'no revenue ($11 the week before)' },
+      { name: 'Hopfolio', visitors: 48, change: null, money: null },
+      { name: 'Shop', visitors: 0, change: null, money: '$40 from 2 payments' },
+      { name: 'Cabra Mail', visitors: 1, change: -67, money: null },
+    ]);
+    expect(parseDigest('• Shop: 10 visits')).toBeNull();
+    expect(parseDigest('')).toBeNull();
+  });
+
+  it('labels the week in the sites\' own timezone', () => {
+    const monday = Date.UTC(2026, 10, 30, 7, 30);
+    expect(digestWeek(monday, ['UTC', 'America/Sao_Paulo'])).toBe('23–29 Nov');
+    // Still Sunday evening in Los Angeles, so the worker counted Sunday 22 to Saturday 28.
+    expect(digestWeek(monday, ['America/Los_Angeles'])).toBe('22–28 Nov');
+    expect(digestWeek(Date.UTC(2026, 11, 7, 8), [])).toBe('30 Nov – 6 Dec');
   });
 });

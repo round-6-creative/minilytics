@@ -1,6 +1,7 @@
 import { navigate } from '../App';
 import type { Alert, PortfolioSite } from '../lib/api';
-import { fmtAgo } from '../lib/format';
+import { digestWeek, parseDigest, type DigestRow } from '../../shared/digest';
+import { fmtAgo, fmtNumber } from '../lib/format';
 import { Favicon } from './Icons';
 
 const TONE: Record<string, string> = {
@@ -9,38 +10,9 @@ const TONE: Record<string, string> = {
   spike: 'border-sky-200 bg-sky-50 text-sky-900',
 };
 
-interface DigestRow {
-  name: string;
-  visitors: string;
-  change: number | null;
-  /** Revenue clause as the worker wrote it: "$11 (+20%) from 1 payment" or "no revenue ($11 the week before)". */
-  money: string | null;
-}
-
-/** The weekly summary is stored as the text sent to Telegram/Slack; read its lines back into rows. */
-export function parseDigest(body: string): DigestRow[] | null {
-  const rows: DigestRow[] = [];
-  for (const line of body.split('\n')) {
-    if (!line.trim()) continue;
-    const m = /^•\s*(.+): ([\d,]+) visitors?(?: \(([+-]?\d+)%\))?(?:, (.+))?$/.exec(line.trim());
-    if (!m) return null;
-    rows.push({ name: m[1], visitors: m[2], change: m[3] === undefined ? null : Number(m[3]), money: m[4] ?? null });
-  }
-  return rows.length ? rows : null;
-}
-
-/** "23–29 Nov": the seven days before the Monday the summary was written. */
-function weekRange(ts: number): string {
-  const monday = Math.floor(ts / 86_400_000) * 86_400_000;
-  const from = new Date(monday - 7 * 86_400_000);
-  const to = new Date(monday - 86_400_000);
-  const day = (d: Date) => d.getUTCDate();
-  const month = (d: Date) => d.toLocaleString('en', { month: 'short', timeZone: 'UTC' });
-  return month(from) === month(to) ? `${day(from)}–${day(to)} ${month(to)}` : `${day(from)} ${month(from)} – ${day(to)} ${month(to)}`;
-}
-
-function Delta({ pct }: { pct: number | null }) {
-  if (pct === null) return <span className="text-stone-400">new</span>;
+function Delta({ pct, visitors }: { pct: number | null; visitors: number }) {
+  // No percentage means the week before had no visitors: "new" if this week has some, nothing to compare otherwise.
+  if (pct === null) return <span className="text-stone-400">{visitors ? 'new' : '—'}</span>;
   if (pct === 0) return <span className="text-stone-400">0%</span>;
   return (
     <span className={pct > 0 ? 'text-emerald-600' : 'text-red-500'}>
@@ -58,11 +30,13 @@ function Dismiss({ onClick }: { onClick: () => void }) {
 }
 
 function Digest({ alert, rows, sites, onDismiss }: { alert: Alert; rows: DigestRow[]; sites: PortfolioSite[]; onDismiss: () => void }) {
+  const matched = rows.map((r) => sites.find((s) => s.name === r.name));
+  const week = digestWeek(alert.ts, matched.flatMap((s) => (s ? [s.timezone] : [])));
   return (
     <div className="card px-5 pb-3 pt-4 text-sm">
       <div className="flex items-baseline gap-2">
         <div className="font-medium">Weekly summary</div>
-        <div className="flex-1 text-stone-400">{weekRange(alert.ts)}</div>
+        <div className="flex-1 text-stone-400">{week}</div>
         <Dismiss onClick={onDismiss} />
       </div>
       <div className="mt-2 grid grid-cols-[1fr_auto_4.5rem] gap-x-4 text-xs text-stone-400">
@@ -71,12 +45,12 @@ function Digest({ alert, rows, sites, onDismiss }: { alert: Alert; rows: DigestR
         <span className="text-right">Change</span>
       </div>
       <div className="mt-1 divide-y divide-stone-100">
-        {rows.map((r) => {
-          const site = sites.find((s) => s.name === r.name);
+        {rows.map((r, i) => {
+          const site = matched[i];
           const lost = r.money?.startsWith('no revenue');
           return (
             <button
-              key={r.name}
+              key={i}
               disabled={!site}
               onClick={() => site && navigate(`/site/${site.id}`)}
               className="-mx-2 grid w-[calc(100%+1rem)] grid-cols-[1fr_auto_4.5rem] items-center gap-x-4 rounded-lg px-2 py-1.5 text-left enabled:hover:bg-stone-50"
@@ -88,9 +62,9 @@ function Digest({ alert, rows, sites, onDismiss }: { alert: Alert; rows: DigestR
                   {r.money && <span className={`block text-xs ${lost ? 'text-stone-400' : 'text-revenue'}`}>{r.money}</span>}
                 </span>
               </span>
-              <span className="text-right tabular-nums">{r.visitors}</span>
+              <span className="text-right tabular-nums">{fmtNumber(r.visitors)}</span>
               <span className="text-right text-xs tabular-nums">
-                <Delta pct={r.change} />
+                <Delta pct={r.change} visitors={r.visitors} />
               </span>
             </button>
           );
@@ -117,7 +91,7 @@ export function Alerts({ alerts, sites, onDismiss }: { alerts: Alert[]; sites: P
       {notices.length > 0 && (
         <div className="mt-2 grid items-start gap-4 lg:grid-cols-2">
           {notices.map((a) => {
-            const faded = a.resolved_at && a.kind !== 'spike';
+            const faded = a.resolved_at && a.kind !== 'spike' && a.kind !== 'digest';
             return (
               <div key={a.id} className={`flex items-start gap-3 rounded-2xl border px-5 py-4 text-sm ${TONE[a.kind] ?? 'card'} ${faded ? 'opacity-60' : ''}`}>
                 <div className="min-w-0 flex-1">
