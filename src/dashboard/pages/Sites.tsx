@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { navigate, useMe } from '../App';
+import { Alerts } from '../components/Alerts';
 import { Favicon } from '../components/Icons';
 import { Logo } from '../components/Logo';
 import { Modal } from '../components/Modal';
 import { api, type Portfolio, type PortfolioSite, type Site } from '../lib/api';
-import { fmtAgo, fmtMoney, fmtNumber, fmtPct } from '../lib/format';
+import { fmtMoney, fmtNumber, fmtPct } from '../lib/format';
 import { useApi } from '../lib/useApi';
 
 const PERIODS = [
@@ -50,13 +51,6 @@ function Sparkline({ series }: { series: PortfolioSite['series'] }) {
   );
 }
 
-const ALERT_TONE: Record<string, string> = {
-  tracking: 'border-amber-200 bg-amber-50 text-amber-900',
-  webhook: 'border-amber-200 bg-amber-50 text-amber-900',
-  spike: 'border-sky-200 bg-sky-50 text-sky-900',
-  digest: 'border-stone-200 bg-white text-stone-800',
-};
-
 export function Sites() {
   const { me } = useMe();
   const [period, setPeriod] = useState(() => {
@@ -100,7 +94,6 @@ export function Sites() {
   const t = data?.totals;
   const prevLabel = PERIODS.find((p) => p.value === period)?.previous ?? 'the period before';
   const ordered = [...(sites ?? [])].sort((a, b) => b.current.revenue - a.current.revenue || b.current.visitors - a.current.visitors);
-  const nameOf = (id: string | null) => sites?.find((s) => s.id === id)?.name;
   const totalRevenue = (key: 'current' | 'previous') =>
     t && t.revenue[key] !== null ? fmtMoney(t.revenue[key]!, t.revenue.currency, t.revenue.decimals, true) : null;
   const mixed = (t?.revenueByCurrency.length ?? 0) > 1;
@@ -178,41 +171,7 @@ export function Sites() {
         </p>
       )}
 
-      {data && data.alerts.length > 0 && (
-        <div className="mt-5 space-y-2">
-          <div className="flex items-center justify-between px-1">
-            <div className="text-sm font-medium text-stone-600">Alerts</div>
-            <button className="text-xs text-stone-400 hover:text-ink" onClick={() => dismiss('all')}>
-              Dismiss all
-            </button>
-          </div>
-          {data.alerts.slice(0, 6).map((a) => (
-            <div key={a.id} className={`flex items-start gap-3 rounded-xl border px-4 py-3 text-sm ${ALERT_TONE[a.kind] ?? ALERT_TONE.digest} ${a.resolved_at && a.kind !== 'digest' && a.kind !== 'spike' ? 'opacity-60' : ''}`}>
-              <div className="min-w-0 flex-1">
-                <div className="font-medium">
-                  {a.title}
-                  {a.resolved_at && (a.kind === 'tracking' || a.kind === 'webhook') ? ' (resolved)' : ''}
-                </div>
-                {a.body && <div className="mt-0.5 whitespace-pre-line opacity-80">{a.body}</div>}
-                <div className="mt-1 text-xs opacity-60">
-                  {fmtAgo(Date.now() - a.ts)} ago
-                  {a.site_id && nameOf(a.site_id) && (
-                    <>
-                      {' · '}
-                      <button className="underline underline-offset-2" onClick={() => navigate(a.kind === 'webhook' || a.kind === 'tracking' ? `/site/${a.site_id}/settings` : `/site/${a.site_id}`)}>
-                        Open {nameOf(a.site_id)}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-              <button className="rounded-lg px-1.5 opacity-50 hover:bg-black/5 hover:opacity-100" onClick={() => dismiss(a.id)} aria-label="Dismiss">
-                ✕
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      {data && data.alerts.length > 0 && <Alerts alerts={data.alerts} sites={sites ?? []} onDismiss={dismiss} />}
 
       <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {!data && !error && [0, 1, 2].map((i) => <div key={i} className="card h-[218px] animate-pulse" />)}
