@@ -713,29 +713,210 @@ export async function handlePaymentApi(c: Context<AppEnv>) {
   return c.json({ ok: true, attributed: !!res.sessionId, visitor_id: res.visitorId });
 }
 
+async function shortHash(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest.slice(0, 12), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function cleanGoalPath(path: string | null): string {
+  if (!path) return '/';
+  const trimmed = path.trim();
+  if (!trimmed.startsWith('/')) return '/';
+  return trimmed.slice(0, 500);
+}
+
+export interface ServerGoalInput {
+  name: string;
+  visitorId?: string | null;
+  sessionId?: string | null;
+  userId?: string | null;
+  email?: string | null;
+  displayName?: string | null;
+  path?: string | null;
+  once?: boolean;
+  props?: Record<string, unknown> | null;
+  now?: number;
+}
+
+export async function recordServerGoal(
+  db: D1Database,
+  site: Site,
+  input: ServerGoalInput,
+): Promise<
+  | { status: 200; ok: true; deduplicated?: boolean; visitor_id: string; matched_by: 'visitor' | 'user_id' | 'email' | 'server_fallback' }
+  | { status: 404; error: string }
+> {
+  const name = input.name.slice(0, 64);
+  const now = input.now ?? Date.now();
+  const userId = input.userId?.slice(0, 128) ?? null;
+  const email = input.email?.toLowerCase().slice(0, 200) ?? null;
+  const displayName = input.displayName?.slice(0, 128) ?? null;
+  const requestedPath = input.path ? cleanGoalPath(input.path) : null;
+
+  let resolvedVid: string | null = null;
+  let session: { id: string; exit_page: string } | null = null;
+  let matchedBy: 'visitor' | 'user_id' | 'email' | 'server_fallback' = 'visitor';
+
+  const latestSessionFor = async (vid: string, preferredSid?: string | null) => {
+    if (preferredSid) {
+      const exact = await db
+        .prepare('SELECT id, exit_page FROM sessions WHERE site_id = ? AND id = ? AND visitor_id = ? LIMIT 1')
+        .bind(site.id, preferredSid, vid)
+        .first<{ id: string; exit_page: string }>();
+      if (exact) return exact;
+    }
+    return db
+      .prepare('SELECT id, exit_page FROM sessions INDEXED BY sessions_visitor WHERE site_id = ? AND visitor_id = ? ORDER BY started_at DESC LIMIT 1')
+      .bind(site.id, vid)
+      .first<{ id: string; exit_page: string }>();
+  };
+
+  if (input.visitorId) {
+    const s = await latestSessionFor(input.visitorId, input.sessionId);
+    if (s) {
+      resolvedVid = input.visitorId;
+      session = s;
+      matchedBy = 'visitor';
+    }
+  }
+
+  if (!session && userId) {
+    const v = await db
+      .prepare('SELECT id FROM visitors INDEXED BY visitors_site_user WHERE site_id = ? AND user_id = ? ORDER BY first_seen DESC LIMIT 1')
+      .bind(site.id, userId)
+      .first<{ id: string }>();
+    if (v) {
+      const s = await latestSessionFor(v.id);
+      if (s) {
+        resolvedVid = v.id;
+        session = s;
+        matchedBy = 'user_id';
+      }
+    }
+  }
+
+  if (!session && email) {
+    const v = await db
+      .prepare('SELECT id FROM visitors INDEXED BY visitors_site_email WHERE site_id = ? AND email = ? ORDER BY first_seen DESC LIMIT 1')
+      .bind(site.id, email)
+      .first<{ id: string }>();
+    if (v) {
+      const s = await latestSessionFor(v.id);
+      if (s) {
+        resolvedVid = v.id;
+        session = s;
+        matchedBy = 'email';
+      }
+    }
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+
+  if (!session) {
+    const identityKey = userId || email;
+    if (!identityKey) {
+      return { status: 404, error: 'visitor not found' };
+    }
+    const suffix = await shortHash(`${site.id}:${identityKey}`);
+    resolvedVid = `srv_${suffix}`;
+    const syntheticSid = `srvs_${suffix}`;
+    const goalPath = requestedPath ?? '/';
+    matchedBy = 'server_fallback';
+
+    // Reuse an existing synthetic server session if this user was already recorded via server fallback.
+    const existingSynthetic = await latestSessionFor(resolvedVid, syntheticSid);
+    if (existingSynthetic) {
+      session = existingSynthetic;
+    } else {
+      session = { id: syntheticSid, exit_page: goalPath };
+      stmts.push(
+        db
+          .prepare('INSERT OR IGNORE INTO visitors (site_id, id, first_seen, user_id, email, name) VALUES (?, ?, ?, ?, ?, ?)')
+          .bind(site.id, resolvedVid, now, userId, email, displayName),
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO sessions (site_id, id, visitor_id, started_at, last_seen_at, pageviews, goals, hostname, entry_page, exit_page, source, channel)
+             VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 'Server', 'Direct')`,
+          )
+          .bind(site.id, syntheticSid, resolvedVid, now, now, site.domain.replace(/^www\./, '').toLowerCase(), goalPath, goalPath),
+      );
+    }
+  } else if (userId || email || displayName) {
+    stmts.push(
+      db.prepare('INSERT OR IGNORE INTO visitors (site_id, id, first_seen) VALUES (?, ?, ?)').bind(site.id, resolvedVid!, now),
+      db
+        .prepare(
+          'UPDATE visitors SET user_id = COALESCE(?, user_id), email = COALESCE(?, email), name = COALESCE(?, name) WHERE site_id = ? AND id = ?',
+        )
+        .bind(userId, email, displayName, site.id, resolvedVid!),
+    );
+  }
+
+  if (input.once) {
+    const already = await db
+      .prepare(
+        `SELECT 1 FROM events INDEXED BY events_session
+         WHERE site_id = ?
+           AND session_id IN (SELECT id FROM sessions INDEXED BY sessions_visitor WHERE site_id = ? AND visitor_id = ?)
+           AND type = 'goal' AND name = ?
+         LIMIT 1`,
+      )
+      .bind(site.id, site.id, resolvedVid!, name)
+      .first();
+    if (already) {
+      if (stmts.length) await db.batch(stmts);
+      return { status: 200, ok: true, deduplicated: true, visitor_id: resolvedVid!, matched_by: matchedBy };
+    }
+  }
+
+  const eventPath = requestedPath ?? session.exit_page ?? '/';
+  const propsJson = input.props && typeof input.props === 'object' ? JSON.stringify(input.props).slice(0, 1000) : null;
+  stmts.push(
+    db.prepare('UPDATE sessions SET goals = goals + 1, last_seen_at = MAX(last_seen_at, ?) WHERE site_id = ? AND id = ?').bind(now, site.id, session.id),
+    db
+      .prepare("INSERT INTO events (site_id, session_id, visitor_id, ts, type, name, path, props) VALUES (?, ?, ?, ?, 'goal', ?, ?, ?)")
+      .bind(site.id, session.id, resolvedVid!, now, name, eventPath, propsJson),
+  );
+  await db.batch(stmts);
+
+  return { status: 200, ok: true, visitor_id: resolvedVid!, matched_by: matchedBy };
+}
+
 /**
- * Server-side goals (e.g. "signup" from your backend).
- * POST /api/v1/goals  { "visitor_id": "...", "name": "signup" }
+ * Server-side goals (e.g. "signup_completed" from your backend).
+ * POST /api/v1/goals  { "visitor_id"?: "...", "user_id"?: "...", "email"?: "...", "name": "signup_completed", "once"?: true }
  */
 export async function handleGoalApi(c: Context<AppEnv>) {
   const site = await siteFromApiKey(c);
   if (!site) return c.json({ error: 'invalid api key' }, 401);
   const b = await c.req.json<Record<string, unknown>>().catch(() => null);
   const vid = str(b?.visitor_id);
+  const sid = str(b?.session_id);
+  const userId = str(b?.user_id);
+  const email = str(b?.email);
+  const displayName = str(b?.display_name);
+  const path = str(b?.path);
   const name = str(b?.name)?.slice(0, 64);
-  if (!vid || !name) return c.json({ error: 'visitor_id and name are required' }, 400);
-  const s = await c.env.DB.prepare(
-    'SELECT id, exit_page FROM sessions INDEXED BY sessions_visitor WHERE site_id = ? AND visitor_id = ? ORDER BY started_at DESC LIMIT 1',
-  )
-    .bind(site.id, vid)
-    .first<{ id: string; exit_page: string }>();
-  if (!s) return c.json({ error: 'visitor not found' }, 404);
-  const now = Date.now();
-  await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE sessions SET goals = goals + 1 WHERE site_id = ? AND id = ?').bind(site.id, s.id),
-    c.env.DB.prepare(
-      "INSERT INTO events (site_id, session_id, visitor_id, ts, type, name, path, props) VALUES (?, ?, ?, ?, 'goal', ?, ?, ?)",
-    ).bind(site.id, s.id, vid, now, name, s.exit_page, b?.props ? JSON.stringify(b.props).slice(0, 1000) : null),
-  ]);
-  return c.json({ ok: true });
+  if (!name || (!vid && !userId && !email)) {
+    return c.json({ error: 'name and at least one of visitor_id, user_id, or email are required' }, 400);
+  }
+  const res = await recordServerGoal(c.env.DB, site, {
+    name,
+    visitorId: vid,
+    sessionId: sid,
+    userId,
+    email,
+    displayName,
+    path,
+    once: b?.once === true,
+    props: b?.props && typeof b.props === 'object' ? (b.props as Record<string, unknown>) : null,
+  });
+  if (res.status === 404) return c.json({ error: res.error }, 404);
+  return c.json({
+    ok: true,
+    deduplicated: res.deduplicated === true,
+    visitor_id: res.visitor_id,
+    matched_by: res.matched_by,
+  });
 }
